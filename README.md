@@ -1,16 +1,20 @@
-# Ranking search results
+# Ранжирование поисковой выдачи
 
-I started with a simple question. If the same listing appears twice in a day, what can the second appearance tell us about the first one?
+Для каждого запроса уже есть список объявлений. Задача модели — расставить их так, чтобы самые полезные для пользователя оказались в первой десятке.
 
-The tricky part is that the entire result page can change. A listing may get a lower predicted click probability (pCTR) just because it now appears next to stronger alternatives. When two searches share several listings, I can compare the change for one listing with the change for its neighbors. That comparison is the main idea behind the last stage of this model.
+**Итоговый NDCG@10 на внешней проверке — 0.33105623.** В тестовой выборке 979 632 объявления с учётом повторных показов и 29 368 поисковых выдач. Тестовых ответов в репозитории нет.
 
-The final run scored **0.33105623 NDCG@10** on the external evaluation. The test file contains 979,632 candidates across 29,368 searches. The labels for that evaluation aren't part of this repository.
+В этом решении я попробовал использовать повторные показы одного объявления. Допустим, в двух выдачах совпали десять объявлений. У девяти из них прогноз вероятности клика (pCTR) немного снизился, а у десятого заметно вырос. Такой скачок интереснее, чем рост pCTR сразу у всех десяти. Чтобы уловить эту разницу, я сравниваю, как изменился pCTR объявления относительно остальных общих объявлений в паре выдач.
 
-## Rebuild the original submission
+## Как воспроизвести результат
 
-If you want to check the result, start here. You'll need the original `sample_submission.csv` in a local `data/` directory. The two ID columns are enough. Keep them as strings.
+Есть два способа запуска. Команда `replay` собирает исходный сабмит из сохранённых прогнозов за один проход. Команда `train` заново строит признаки и обучает все модели. Обе запускаются из корня проекта без Jupyter.
 
-I used Python 3.13.7 on Windows. From the repository root in PowerShell, run
+### Быстрая сборка без обучения
+
+Понадобится исходный `sample_submission.csv`. Положите его в папку `data/`. Достаточно столбцов `search_id` и `item_id`. Сохраните идентификаторы в исходном виде, включая ведущие нули.
+
+Я запускал проект на Windows с Python 3.13.7. Вот команды для PowerShell.
 
 ```powershell
 py -3.13 -m venv .venv
@@ -19,22 +23,32 @@ python -m pip install -r requirements-replay.txt
 python run.py replay
 ```
 
-This writes `runs/replay/submission.csv` in the same row order as the template. No GPU or training data is needed.
+В `runs/replay/submission.csv` появятся оценки всех объявлений. Порядок строк совпадёт с шаблоном.
 
-For the compact top ten, put the original `test.csv.gz` and the trusted `pack_submission.py` from the dataset next to the template. The following command runs that script locally.
+В `model/reference.npz` я сохранил базовый прогноз, две поправки, две маски для их применения и контрольную сумму упорядоченных пар идентификаторов. При запуске программа проверяет, что набор кандидатов совпадает, пересчитывает итоговые оценки и возвращает строки в исходный порядок. Для другого набора кандидатов потребуется обучение. Текстов запросов, идентификаторов объявлений и целевой переменной в этом файле нет.
+
+### Как получить топ-10
+
+Положите в `data/` ещё два файла из исходного набора — `test.csv.gz` и `pack_submission.py`. Флаг `--pack` запускает этот скрипт локально.
 
 ```powershell
 python run.py replay --pack
 Get-FileHash runs/replay/submission-top10.txt
 ```
 
-The SHA-256 of my original packed file on Windows is `7016fff494eddb4032667bcc143d7f0d86896f58ea65ce33380447935c728e10`. Line endings can change the file hash on other systems.
+Я сравнил собранный файл с исходным сабмитом на Windows. Они совпали побайтно. Ниже приведён SHA-256 исходного `submission-top10.txt`.
 
-Replay reads `model/reference.npz`. It contains the base score, two adjustments, two eligibility masks and a fingerprint of the ordered candidate keys. The code checks the keys, recomputes the blend and restores the template order. The snapshot is specific to these candidates. It contains no query text, listing IDs or target labels.
+```text
+7016fff494eddb4032667bcc143d7f0d86896f58ea65ce33380447935c728e10
+```
 
-## Train from scratch
+На другой системе контрольная сумма может отличаться из-за перевода строк.
 
-Add `train.csv` and `test.csv` to `data/`. Gzipped inputs also work. If both versions exist, the loader reads the plain CSV first. You can point every command at another folder with `--data`.
+### Обучение с нуля
+
+Для обучения нужны `train.csv`, `test.csv` и `sample_submission.csv`. Можно оставить таблицы в формате `.csv.gz`. Если в папке есть обе версии одной таблицы, загрузчик выберет несжатую. Путь к данным можно передать через `--data`.
+
+В том же окружении установите остальные зависимости и запустите обучение.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -42,32 +56,66 @@ python -m preprocessing.eda
 python run.py train --device gpu --pack
 ```
 
-The EDA command is optional. It prints daily counts, missing values, the share of repeated impressions and the NDCG@10 of raw pCTR on the labeled rows. The metric uses linear gains and skips searches with no positive target.
+Шаг `preprocessing.eda` можно пропустить. Он выводит статистику по дням, долю повторных показов, пропуски и NDCG@10 при сортировке по исходному pCTR на обучающей выборке. При расчёте метрики я использую линейную шкалу релевантности и исключаю выдачи без положительных примеров.
 
-I trained CatBoost and XGBoost on an NVIDIA GPU. LightGBM runs on the CPU. Use `--device cpu` if you don't have CUDA. Omit `--pack` if you only need the CSV. Training never reads the reference snapshot.
+CatBoost и XGBoost я обучал на видеокарте NVIDIA, LightGBM — на процессоре. Без CUDA укажите `--device cpu`. Если нужен только CSV, уберите `--pack`.
 
-A new run writes to `runs/train/`. To try another blend without fitting the trees again, edit [blend.py](model/blend.py) and run
+Результаты сохраняются в `runs/train/`. Обучение не использует `reference.npz`. Порядок 117 признаков, параметры моделей и начальное значение генератора случайных чисел зафиксированы в [config.py](model/config.py). При повторном обучении, особенно на GPU, отдельные позиции могут измениться.
+
+Если хочется поэкспериментировать с весами, достаточно изменить [blend.py](model/blend.py) и пересобрать выдачу из прогнозов своего запуска.
 
 ```powershell
 python run.py replay --snapshot runs/train/predictions.npz --output runs/reblended
 ```
 
-Seeds, model parameters and the order of the 117 input features live in [config.py](model/config.py). A fresh fit can move a few listings around, especially on GPU. Use the reference snapshot for a byte-for-byte comparison with the original submission.
+## Как устроено решение
 
-## How the ranking works
+### Что можно узнать из одной выдачи
 
-**Start with the search.** The model compares price, pCTR, recency and browsing history with the other candidates in the same search. For text I use word and character TF-IDF, BM25 and Ridge. I also connect queries that bring up the same listings. I keep up to five neighboring queries after checking overlap and numbers in the query. This helps avoid expanding a query for one model number into a different one.
+Цена в 30 тысяч рублей мало что говорит сама по себе. Для одного запроса это самый дешёвый вариант, для другого — вдвое дороже большинства предложений. Поэтому наряду с исходными значениями я использую ранги и отклонения от типичных значений внутри выдачи. Так же сравниваю pCTR, давность просмотров и другие признаки.
 
-**Match the frequency of repeats.** In the training data, roughly 26–29% of rows belong to listings seen more than once that day. In the test data it's 13–15%. I split training searches into three buckets and compute intraday features inside each bucket. I repeat this with three different assignments and average the predictions. Test searches stay together.
+Для текста использую TF-IDF по словам и символьным n-граммам, BM25 и линейные модели Ridge. Ещё я связываю запросы через объявления, которые по ним показывались. Если у двух запросов мало общих слов, но регулярно встречаются одни и те же товары, формулировки могут дополнять друг друга. Для каждого запроса отбираю до пяти соседних. Отдельно проверяю числа, чтобы при расширении запроса не подмешать другую модель товара.
 
-**Combine six scores.** [The base ensemble](model/ensemble.py) uses a custom LightGBM objective, XE-NDCG, QuerySoftMax, YetiRank, XGBoost ranking and an expected-gain estimate from two binary classifiers. Each score is standardized within its search before averaging, so a model with a wider output range doesn't dominate the order.
+### Зачем делить обучающие данные на три части
 
-**Adjust a subset of rows.** [The specialist models](model/specialists.py) compare two fits, one with the extra signals and one with just the shared context. Their difference in log odds estimates how much the extra information changes the prediction. Repeats cover 14.47% of test rows. Matched pairs cover 7.03% and can overlap with repeats. In those cases I reduce the repeat weight to avoid counting the same signal twice.
+В зависимости от дня в обучающей выборке **26–29%** строк приходятся на объявления, которые показали несколько раз за день. В тесте таких строк всего **13–15%**. Если считать повторы по всему обучающему дню, модель привыкнет к гораздо более подробной истории показов.
 
-This is a batch ranking setup. Some features use later appearances in the same unlabeled day. An online system would need to replace those features. The history adjustments also assume the original day numbering, with training on days 0–4 and inference on days 8–12.
+Поэтому я распределяю поисковые выдачи по трём группам и считаю внутридневные признаки внутри каждой группы. Все объявления одной выдачи остаются вместе. Всего обучаю ансамбль три раза с разными разбиениями и усредняю прогнозы. В тесте использую все выдачи дня вместе.
 
-## Where to look
+### Как объединяются модели
 
-[The feature pipeline](preprocessing/pipeline.py) shows the order of operations. The underlying [feature modules](preprocessing/features/) separate search context, text, time gaps, sessions, relevance, target encoding and search pairs. [The entry point](run.py) handles key alignment, training, replay and export.
+[Базовый ансамбль](model/ensemble.py) даёт шесть оценок для каждого объявления.
 
-To run the checks for ranking, partitioning and submission alignment, install `pytest` and run `python -m pytest -q`.
+| Модель | Что она оценивает |
+| --- | --- |
+| LightGBM с собственной функцией потерь | Учитывает вклад в идеальный DCG@10 и усиливает вес выдач, где положительные примеры получили низкие оценки |
+| LightGBM с XE-NDCG | Оптимизирует порядок объявлений с учётом уровней релевантности |
+| CatBoost с QuerySoftMax | Распределяет вероятность между объявлениями одной выдачи |
+| CatBoost с YetiRank | Сравнивает пары объявлений внутри выдачи |
+| XGBoost с rank:ndcg | Учитывает, как перестановка двух объявлений повлияет на NDCG |
+| Два классификатора LightGBM | Оценивают ожидаемую релевантность по формуле `P(y ≥ 1) + 2 × P(y = 3)` |
+
+У моделей разный масштаб прогнозов. Перед усреднением я стандартизирую оценки внутри каждой выдачи, чтобы одна модель не перевешивала остальные только из-за большего разброса значений.
+
+### Когда меняется базовый прогноз
+
+[Дополнительные модели](model/specialists.py) обучаются парами. Первая видит только общий контекст, вторая получает ещё и признаки повторов или совпавших выдач. Разницу их прогнозов в логарифмах шансов я использую как поправку к базовой оценке.
+
+В исходном тесте поправка за повторные показы применялась к **14,47%** строк, а за совпадения в парах выдач — к **7,03%**. Эти группы пересекаются. Когда доступны обе поправки, я уменьшаю вес первой, чтобы дважды не учитывать один и тот же сигнал.
+
+Важное ограничение — модель обрабатывает сразу весь дневной набор. Часть признаков использует более поздние показы того же дня. При ранжировании в реальном времени их пришлось бы заменить. Поправки к истории просмотров также рассчитаны на исходную нумерацию дней — 0–4 для обучения и 8–12 для теста.
+
+## Где искать нужный код
+
+- [run.py](run.py) запускает обучение или пересборку, проверяет соответствие строк и записывает результат.
+- [preprocessing/eda.py](preprocessing/eda.py) собирает статистику по данным.
+- [preprocessing/pipeline.py](preprocessing/pipeline.py) задаёт порядок расчёта признаков.
+- [preprocessing/features/](preprocessing/features/) содержит отдельные модули для текста, статистики выдачи, динамики показов, сессий, релевантности, кодирования категорий и пар выдач.
+- [model/](model/) содержит параметры, модели, логику объединения прогнозов и работу с сохранёнными результатами.
+
+Проверки метрики, разбиения, совмещения строк и итоговых оценок запускаются из корня проекта.
+
+```powershell
+python -m pip install pytest
+python -m pytest -q
+```
