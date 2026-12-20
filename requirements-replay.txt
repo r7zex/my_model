@@ -1,4 +1,0 @@
-numpy==2.2.2
-pandas==2.2.3
-polars==2.0.0
-pyarrow==25.0.1

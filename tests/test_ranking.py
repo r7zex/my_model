@@ -1,10 +1,12 @@
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
 
+import run
 from model.blend import blend, znorm_by_search
 from model.config import FEATURES
-from model.snapshot import load_snapshot, save_snapshot
 from preprocessing.dataset import calc_ndcg10
 from preprocessing.features.core import filter_pos_searches
 from preprocessing.features.dynamics import make_bucket_map
@@ -49,13 +51,43 @@ def test_dispersion_cap(keys):
     np.testing.assert_allclose(actual, expected)
 
 
-def test_snapshot_rejects_reordered_input(tmp_path, keys):
-    path = tmp_path / "predictions.npz"
-    values = np.arange(4, dtype=float)
-    save_snapshot(path, keys, values, values, values, values > 1, values > 2)
-    np.testing.assert_array_equal(load_snapshot(path, keys)[0], values)
-    with pytest.raises(ValueError, match="Candidate keys"):
-        load_snapshot(path, keys.iloc[::-1])
+@pytest.mark.parametrize("filename", ["test.csv.gz", "test.csv"])
+def test_default_run_trains_and_packs(tmp_path, monkeypatch, keys, filename):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run.py"])
+    data = tmp_path / "data"
+    data.mkdir()
+    keys.to_csv(data / filename, index=False)
+    keys.iloc[::-1].to_csv(data / "sample_submission.csv", index=False)
+    (data / "pack_submission.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "assert Path(sys.argv[1]).is_file()\n"
+        "test = Path(sys.argv[sys.argv.index('--candidates') + 1])\n"
+        "Path(sys.argv[sys.argv.index('--output') + 1]).write_text(test.name)\n",
+        encoding="utf-8",
+    )
+
+    def fake_train(directory, ordered, device):
+        assert directory.resolve() == data
+        pd.testing.assert_frame_equal(ordered, keys)
+        return np.arange(len(keys))
+
+    monkeypatch.setattr(run, "train", fake_train)
+    run.main()
+    output = tmp_path / "runs" / "train"
+    result = pd.read_csv(output / "submission.csv")
+    assert result.score.tolist() == [3, 2, 1, 0]
+    assert (output / "submission-top10.txt").read_text() == filename
+
+
+def test_missing_packer_stops_before_training(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run.py"])
+    with pytest.raises(SystemExit) as exc:
+        run.main()
+    assert exc.value.code == 2
+    assert "pack_submission.py" in capsys.readouterr().err
 
 
 def test_submission_keeps_template_order(keys):

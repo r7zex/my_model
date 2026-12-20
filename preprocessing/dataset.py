@@ -55,10 +55,16 @@ def calc_ndcg10(df: pd.DataFrame, scores, k: int = 10) -> float:
 KEYS = ["search_id", "item_id"]
 
 
+def table_path(directory: Path, name: str) -> Path:
+    for suffix in (".csv", ".csv.gz"):
+        path = directory / f"{name}{suffix}"
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"Missing {name}.csv or {name}.csv.gz in {directory}")
+
+
 def read_table(directory: Path, name: str) -> pd.DataFrame:
-    path = directory / f"{name}.csv"
-    if not path.is_file():
-        path = directory / f"{name}.csv.gz"
+    path = table_path(directory, name)
     df = pl.read_csv(path, schema_overrides=SCHEMA_OVERRIDES).to_pandas()
     if df[KEYS].isna().any().any() or df.duplicated(KEYS).any():
         raise ValueError(f"Missing or duplicate candidate keys in {path}")
