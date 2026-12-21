@@ -146,6 +146,8 @@ def add_bm25_and_price_features(
     tr_fe: pd.DataFrame,
     eval_full: pd.DataFrame | None = None,
     ev_fe: pd.DataFrame | None = None,
+    *,
+    label_gap_days: int = 0,
 ) -> None:
 
     bm_tr = _bm25_single(tr_fe).to_pandas()
@@ -202,9 +204,9 @@ def add_bm25_and_price_features(
         past_all = full_p_pl.filter(pl.col("day") < d)
         if past_all.height == 0:
             continue
-        m_past_pos = days_tr < d
+        m_past_pos = days_tr < d - label_gap_days
         m_cur_pos = days_tr == d
-        if not m_past_pos.any() or not m_cur_pos.any():
+        if not m_cur_pos.any() or (label_gap_days == 0 and not m_past_pos.any()):
             continue
 
         q_pm = (
@@ -220,8 +222,18 @@ def add_bm25_and_price_features(
         cur_p = (
             pos_tr_pl.filter(pl.col("day") == d)
             .select(["q_norm", "t_norm", "log_price"])
-            .join(q_pm.select(["q_norm", "_qlp"]), on="q_norm", how="left")
-            .join(t_pm.select(["t_norm", "_tlp"]), on="t_norm", how="left")
+            .join(
+                q_pm.select(["q_norm", "_qlp"]),
+                on="q_norm",
+                how="left",
+                maintain_order="left" if label_gap_days else None,
+            )
+            .join(
+                t_pm.select(["t_norm", "_tlp"]),
+                on="t_norm",
+                how="left",
+                maintain_order="left" if label_gap_days else None,
+            )
             .with_columns(
                 [
                     (pl.col("log_price") - pl.col("_qlp")).cast(pl.Float32).alias("lq"),
@@ -231,6 +243,9 @@ def add_bm25_and_price_features(
         )
         lp_vs_q[m_cur_pos] = cur_p["lq"].to_numpy()
         lp_vs_t[m_cur_pos] = cur_p["lt"].to_numpy()
+        if not m_past_pos.any():
+            del q_pm, t_pm, cur_p
+            continue
 
         idx_p = np.flatnonzero(m_past_pos)
         idx_c = np.flatnonzero(m_cur_pos)
@@ -395,8 +410,18 @@ def add_bm25_and_price_features(
 
         ev_f3_pl = (
             ev_pl.select(["search_id", "item_id", "q_norm", "t_norm", "log_price"])
-            .join(q_pm_all.select(["q_norm", "_qlp"]), on="q_norm", how="left")
-            .join(t_pm_all.select(["t_norm", "_tlp"]), on="t_norm", how="left")
+            .join(
+                q_pm_all.select(["q_norm", "_qlp"]),
+                on="q_norm",
+                how="left",
+                maintain_order="left" if label_gap_days else None,
+            )
+            .join(
+                t_pm_all.select(["t_norm", "_tlp"]),
+                on="t_norm",
+                how="left",
+                maintain_order="left" if label_gap_days else None,
+            )
             .with_columns(
                 [
                     (pl.col("log_price") - pl.col("_qlp"))

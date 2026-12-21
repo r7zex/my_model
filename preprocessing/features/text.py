@@ -114,8 +114,14 @@ def fit_query_pool_and_tfidf(train_full: pd.DataFrame, tr_pos_df: pd.DataFrame):
         pl.col("q_norm_2").head(5).str.join(" ").alias("neigh_text")
     )
     q_pool_map = dict(zip(pool_df["q_norm"].to_list(), pool_df["neigh_text"].to_list()))
+    del tr_qi, q_meta, shared_qi, clean_pairs, pool_df
+    vec_w, vec_c = fit_text_vectorizers(tr_pos_df)
+    gc.collect()
+    return q_pool_map, vec_w, vec_c
 
-    txt_src = pl.from_pandas(tr_pos_df[["query", "title"]]).with_columns(
+
+def fit_text_vectorizers(training: pd.DataFrame):
+    txt_src = pl.from_pandas(training[["query", "title"]]).with_columns(
         [
             normalize_text_expr("query").alias("q_norm"),
             normalize_text_expr("title").alias("t_norm"),
@@ -148,9 +154,23 @@ def fit_query_pool_and_tfidf(train_full: pd.DataFrame, tr_pos_df: pd.DataFrame):
     )
     vec_c.fit(fit_corpus)
 
-    del tr_qi, q_meta, shared_qi, clean_pairs, pool_df, txt_src, fit_corpus
-    gc.collect()
-    return q_pool_map, vec_w, vec_c
+    return vec_w, vec_c
+
+
+def _direct_cosine(vectorizer, queries, titles):
+    unique_queries, query_index = np.unique(queries, return_inverse=True)
+    unique_titles, title_index = np.unique(titles, return_inverse=True)
+    query_vectors = vectorizer.transform(unique_queries)
+    title_vectors = vectorizer.transform(unique_titles)
+    result = np.empty(len(titles), dtype=np.float32)
+    for start in range(0, len(titles), 10_000):
+        rows = slice(start, start + 10_000)
+        result[rows] = np.asarray(
+            query_vectors[query_index[rows]]
+            .multiply(title_vectors[title_index[rows]])
+            .sum(axis=1)
+        ).ravel()
+    return result
 
 
 def fast_lowmem_cos(vec, q_list, qexp_list, t_list, s_ids):
@@ -207,7 +227,7 @@ def fast_lowmem_cos(vec, q_list, qexp_list, t_list, s_ids):
 
 
 def compute_text_features(
-    df_in: pd.DataFrame, q_pool_map: dict, vec_w, vec_c
+    df_in: pd.DataFrame, q_pool_map: dict | None, vec_w, vec_c
 ) -> pd.DataFrame:
     txt_pl = (
         pl.from_pandas(df_in[["search_id", "item_id", "query", "title"]])
@@ -226,16 +246,22 @@ def compute_text_features(
     )
 
     qn = txt_pl["q_norm"].to_list()
-    qe = [f"{q} {q_pool_map[q]}" if q in q_pool_map else q for q in qn]
     tn = txt_pl["t_norm"].to_list()
-    sa = txt_pl["search_id"].to_numpy()
-    hp = np.fromiter(
-        (1 if q in q_pool_map else 0 for q in qn), dtype=np.int8, count=len(qn)
-    )
-
-    cw, cpw, ccw = fast_lowmem_cos(vec_w, qn, qe, tn, sa)
-    cc, cpc, ccc = fast_lowmem_cos(vec_c, qn, qe, tn, sa)
-    del qn, qe, tn, sa
+    if q_pool_map is None:
+        cw = _direct_cosine(vec_w, qn, tn)
+        cc = _direct_cosine(vec_c, qn, tn)
+        hp = np.zeros(len(qn), dtype=np.int8)
+        cpw = ccw = cpc = ccc = np.zeros(len(qn), dtype=np.float32)
+    else:
+        qe = [f"{q} {q_pool_map[q]}" if q in q_pool_map else q for q in qn]
+        sa = txt_pl["search_id"].to_numpy()
+        hp = np.fromiter(
+            (1 if q in q_pool_map else 0 for q in qn), dtype=np.int8, count=len(qn)
+        )
+        cw, cpw, ccw = fast_lowmem_cos(vec_w, qn, qe, tn, sa)
+        cc, cpc, ccc = fast_lowmem_cos(vec_c, qn, qe, tn, sa)
+        del qe, sa
+    del qn, tn
 
     txt_pl = (
         txt_pl.with_columns(
@@ -428,7 +454,8 @@ def compute_text_features(
             ]
         )
     )
-    out = txt_pl.select(["search_id", "item_id"] + ALL_TEXT_COLS).to_pandas()
+    columns = T1_COLS + T2_COLS if q_pool_map is None else ALL_TEXT_COLS
+    out = txt_pl.select(["search_id", "item_id"] + columns).to_pandas()
     del txt_pl
     gc.collect()
     return out

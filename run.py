@@ -24,6 +24,10 @@ MODELS = {
         "CatBoost QuerySoftMax + LightGBM Focal (25 features)",
         Path("runs/honest_models/ensemble"),
     ),
+    "4": (
+        "CatBoost + LightGBM + XGBoost (86 request-time features)",
+        Path("runs/honest_models/full_ensemble"),
+    ),
 }
 
 
@@ -32,12 +36,12 @@ def select_model(parser: argparse.ArgumentParser) -> str:
         print(f"{choice}. {label}")
     while True:
         try:
-            choice = input("Select a model [1-3]: ").strip()
+            choice = input("Select a model [1-4]: ").strip()
         except EOFError:
-            parser.error("Select a model by entering 1, 2, or 3.")
+            parser.error("Select a model by entering a number from 1 to 4.")
         if choice in MODELS:
             return choice
-        print("Enter 1, 2, or 3.", flush=True)
+        print("Enter a number from 1 to 4.", flush=True)
 
 
 def train_batch(
@@ -63,6 +67,10 @@ def train_selected_model(
 ) -> np.ndarray:
     if choice == "1":
         return train_batch(train, candidates, device)
+    if choice == "4":
+        from honest_models.full_ensemble.model import fit_predict
+
+        return fit_predict(train, candidates, device)
     if choice == "2":
         from honest_models.catboost_ranker import model
     else:
@@ -120,17 +128,16 @@ def main() -> None:
     parser.add_argument(
         "--validation-day",
         type=int,
-        help="Score this labelled day with a 25-feature model",
+        help="Score this labelled day with model 2, 3, or 4",
     )
     parser.add_argument(
         "--label-gap-days",
         type=int,
-        default=0,
-        help="Exclude this many days before the validation day from training",
+        help="Exclude this many days before validation (default: 1 for model 4, otherwise 0)",
     )
     args = parser.parse_args()
     day = args.validation_day
-    if args.label_gap_days < 0 or (args.label_gap_days and day is None):
+    if args.label_gap_days is not None and (args.label_gap_days < 0 or day is None):
         parser.error(
             "--label-gap-days requires a validation day and a non-negative gap"
         )
@@ -138,12 +145,17 @@ def main() -> None:
     choice = select_model(parser)
     if day is not None:
         if choice == "1":
-            parser.error("Local evaluation is available for models 2 and 3.")
+            parser.error("Local evaluation is available for models 2, 3, and 4.")
+        gap = args.label_gap_days
+        if gap is None:
+            gap = 1 if choice == "4" else 0
+        if choice == "4" and gap < 1:
+            parser.error("Model 4 requires at least one full day for labels to mature.")
         train = read_table(args.data, "train")
         candidates = (
             train.loc[train["day"].eq(day)].sort_values(KEYS).reset_index(drop=True)
         )
-        train = train.loc[train["day"].lt(day - args.label_gap_days)]
+        train = train.loc[train["day"].lt(day - gap)]
         scores = train_selected_model(choice, train, candidates, args.device)
         value = calc_ndcg10(candidates, scores)
         baseline = calc_ndcg10(candidates, candidates["pctr"])

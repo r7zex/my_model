@@ -24,6 +24,28 @@ F4_COLS = [
 ]
 
 
+def _day_priors(src: pl.DataFrame, label_gap_days: int) -> pl.DataFrame:
+    daily = (
+        src.group_by("day")
+        .agg(
+            pl.col("y_click").sum().alias("clicks"),
+            pl.col("y_gain").sum().alias("gain"),
+            pl.len().cast(pl.Float64).alias("count"),
+        )
+        .sort("day")
+    )
+    available = daily.select(
+        (pl.col("day") + label_gap_days + 1).alias("day"),
+        (pl.col("clicks").cum_sum() / pl.col("count").cum_sum())
+        .cast(pl.Float32)
+        .alias("_g_click"),
+        (pl.col("gain").cum_sum() / pl.col("count").cum_sum())
+        .cast(pl.Float32)
+        .alias("_g_gain"),
+    ).set_sorted("day")
+    return daily.select("day").join_asof(available, on="day")
+
+
 def _forward_te_group(
     dst_tr_pl: pl.DataFrame,
     src_pl: pl.DataFrame,
@@ -34,6 +56,7 @@ def _forward_te_group(
     dst_ev_pl: pl.DataFrame | None = None,
     ev_g_click: float = 0.0,
     ev_g_gain: float = 0.0,
+    label_gap_days: int = 0,
 ):
     per_d = (
         src_pl.group_by(keys + ["day"])
@@ -44,6 +67,7 @@ def _forward_te_group(
                 pl.len().cast(pl.Float32).alias("_c_d"),
             ]
         )
+        .with_columns(pl.col("day") + label_gap_days)
         .sort(keys + ["day"])
     )
 
@@ -167,6 +191,8 @@ def add_forward_encodings(
     tr_fe: pd.DataFrame,
     eval_full: pd.DataFrame | None = None,
     ev_fe: pd.DataFrame | None = None,
+    *,
+    label_gap_days: int = 0,
 ) -> None:
 
     src_pl = (
@@ -182,39 +208,7 @@ def add_forward_encodings(
         .drop(["query", "title", "target"])
     )
 
-    day_priors_pl = (
-        src_pl.group_by("day")
-        .agg(
-            [
-                pl.col("y_click").sum().alias("_dc"),
-                pl.col("y_gain").sum().alias("_dg"),
-                pl.len().cast(pl.Float64).alias("_dn"),
-            ]
-        )
-        .sort("day")
-        .with_columns(
-            [
-                pl.col("_dc").cum_sum().shift(1).fill_null(0.0).alias("_pc"),
-                pl.col("_dg").cum_sum().shift(1).fill_null(0.0).alias("_pg"),
-                pl.col("_dn").cum_sum().shift(1).fill_null(0.0).alias("_pn"),
-            ]
-        )
-        .with_columns(
-            [
-                pl.when(pl.col("_pn") > 0)
-                .then(pl.col("_pc") / pl.col("_pn"))
-                .otherwise(None)
-                .cast(pl.Float32)
-                .alias("_g_click"),
-                pl.when(pl.col("_pn") > 0)
-                .then(pl.col("_pg") / pl.col("_pn"))
-                .otherwise(None)
-                .cast(pl.Float32)
-                .alias("_g_gain"),
-            ]
-        )
-        .select(["day", "_g_click", "_g_gain"])
-    )
+    day_priors_pl = _day_priors(src_pl, label_gap_days)
     ev_g_click = float(src_pl["y_click"].mean())
     ev_g_gain = float(src_pl["y_gain"].mean())
 
@@ -257,6 +251,7 @@ def add_forward_encodings(
             dst_ev_pl=dst_ev_pl,
             ev_g_click=ev_g_click,
             ev_g_gain=ev_g_gain,
+            label_gap_days=label_gap_days,
         )
 
     tr_f4_pd = dst_tr_pl.select(["search_id", "item_id"] + F4_COLS).to_pandas()
@@ -287,6 +282,8 @@ def add_catloc_forward_te(
     tr_fe: pd.DataFrame,
     eval_full: pd.DataFrame | None = None,
     ev_fe: pd.DataFrame | None = None,
+    *,
+    label_gap_days: int = 0,
 ) -> None:
     src_pl = (
         pl.from_pandas(train_full[["day", "category", "location_id", "target"]])
@@ -301,39 +298,7 @@ def add_catloc_forward_te(
         .drop("target")
     )
 
-    day_priors_pl = (
-        src_pl.group_by("day")
-        .agg(
-            [
-                pl.col("y_click").sum().alias("_dc"),
-                pl.col("y_gain").sum().alias("_dg"),
-                pl.len().cast(pl.Float64).alias("_dn"),
-            ]
-        )
-        .sort("day")
-        .with_columns(
-            [
-                pl.col("_dc").cum_sum().shift(1).fill_null(0.0).alias("_pc"),
-                pl.col("_dg").cum_sum().shift(1).fill_null(0.0).alias("_pg"),
-                pl.col("_dn").cum_sum().shift(1).fill_null(0.0).alias("_pn"),
-            ]
-        )
-        .with_columns(
-            [
-                pl.when(pl.col("_pn") > 0)
-                .then(pl.col("_pc") / pl.col("_pn"))
-                .otherwise(None)
-                .cast(pl.Float32)
-                .alias("_g_click"),
-                pl.when(pl.col("_pn") > 0)
-                .then(pl.col("_pg") / pl.col("_pn"))
-                .otherwise(None)
-                .cast(pl.Float32)
-                .alias("_g_gain"),
-            ]
-        )
-        .select(["day", "_g_click", "_g_gain"])
-    )
+    day_priors_pl = _day_priors(src_pl, label_gap_days)
     ev_gc, ev_gg = float(src_pl["y_click"].mean()), float(src_pl["y_gain"].mean())
 
     dst_tr = pl.from_pandas(
@@ -370,6 +335,7 @@ def add_catloc_forward_te(
             dst_ev_pl=dst_ev,
             ev_g_click=ev_gc,
             ev_g_gain=ev_gg,
+            label_gap_days=label_gap_days,
         )
 
     add_cols_checked(

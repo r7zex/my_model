@@ -57,6 +57,7 @@ def test_dispersion_cap(keys):
         ("1", "test.csv.gz", "runs/train"),
         ("2", "test.csv", "runs/honest_models/catboost_ranker"),
         ("3", "test.csv.gz", "runs/honest_models/ensemble"),
+        ("4", "test.csv.gz", "runs/honest_models/full_ensemble"),
     ],
 )
 def test_menu_trains_and_packs_without_template(
